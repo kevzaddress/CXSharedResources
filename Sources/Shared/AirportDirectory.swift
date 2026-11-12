@@ -1,97 +1,88 @@
 import Foundation
 
-/// Provides airport metadata lookups, including time zone resolution for ICAO and IATA codes.
+/// Airport time zones are keyed by codes, never by display names or nearby cities.
 final class AirportDirectory {
     static let shared = AirportDirectory()
 
     private var icaoToIATA: [String: String] = [:]
-    private var iataToName: [String: String] = [:]
-    private var iataToTimeZone: [String: TimeZone] = [:]
+    private var knownIATA: Set<String> = []
+    private var zones: [String: TimeZone] = [:]
+    private var unresolved: [String: String] = [:]
+    private var ambiguousICAO: Set<String> = []
 
     private init() {
-        loadAirports()
-        loadTimeZones()
+        guard let airportsURL = resourceURL(named: "airports", extension: "json"),
+              let zonesURL = resourceURL(named: "timezones", extension: "json"),
+              let airportsData = try? Data(contentsOf: airportsURL),
+              let zonesData = try? Data(contentsOf: zonesURL),
+              let airports = try? JSONDecoder().decode([String: Airport].self, from: airportsData),
+              let mapping = try? JSONDecoder().decode(ZoneFile.self, from: zonesData) else { return }
+        configure(airports: airports.mapValues { $0.icao ?? "" },
+                  timeZones: mapping.airports, unresolved: mapping.unresolvedAirports ?? [:])
     }
 
-    /// Returns the time zone for the supplied airport code (ICAO or IATA).
+    /// Injectable catalogue for malformed-data and ambiguity regression tests.
+    init(airports: [String: String], timeZones: [String: String], unresolved: [String: String] = [:]) {
+        configure(airports: airports, timeZones: timeZones, unresolved: unresolved)
+    }
+
     func timeZone(for airportCode: String) -> TimeZone? {
-        let normalized = airportCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-
-        if let tz = iataToTimeZone[normalized] {
-            return tz
-        }
-
-        if let iata = icaoToIATA[normalized], let tz = iataToTimeZone[iata] {
-            return tz
-        }
-
-        if let name = iataToName[normalized], let tz = iataToTimeZone[name.uppercased()] {
-            return tz
-        }
-
-        if let iata = icaoToIATA[normalized],
-           let name = iataToName[iata],
-           let tz = iataToTimeZone[name.uppercased()] {
-            return tz
-        }
-
-        return nil
+        guard let code = canonicalIATA(airportCode), unresolved[code] == nil else { return nil }
+        return zones[code]
     }
 
-    /// Returns the canonical IATA code for a given ICAO code, if known.
+    func timeZoneIssue(for airportCode: String) -> String? {
+        guard timeZone(for: airportCode) == nil else { return nil }
+        let code = Self.normalize(airportCode)
+        guard let iata = canonicalIATA(code) else {
+            return "Airport code \(code) is unknown or ambiguous. Check the IATA or ICAO code."
+        }
+        if unresolved[iata] != nil {
+            return "The time zone for \(iata) is not verified. Check the airport code; if it is correct, contact support. Export is paused to protect the flight date."
+        }
+        return "The time zone for \(iata) is unavailable. Update the app and iOS or contact support. Export is paused to protect the flight date."
+    }
+
     func iataCode(forICAO icao: String) -> String? {
-        icaoToIATA[icao.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()]
+        let code = Self.normalize(icao)
+        return ambiguousICAO.contains(code) ? nil : icaoToIATA[code]
     }
 
-    // MARK: - Loading helpers
+    private func canonicalIATA(_ value: String) -> String? {
+        let code = Self.normalize(value)
+        if knownIATA.contains(code) { return code }
+        return iataCode(forICAO: code)
+    }
 
-    private func loadAirports() {
-        guard let url = resourceURL(named: "airports", extension: "json") else { return }
-        do {
-            let data = try Data(contentsOf: url)
-            if let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                for (iata, value) in raw {
-                    guard let dict = value as? [String: Any] else { continue }
-                    if let name = dict["name"] as? String, !name.isEmpty {
-                        iataToName[iata.uppercased()] = name.uppercased()
-                    }
-                    if let icao = dict["icao"] as? String, !icao.isEmpty {
-                        icaoToIATA[icao.uppercased()] = iata.uppercased()
-                    }
-                }
+    private static func normalize(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    }
+
+    private func configure(airports: [String: String], timeZones: [String: String], unresolved: [String: String]) {
+        for (iata, icao) in airports {
+            let code = Self.normalize(iata)
+            knownIATA.insert(code)
+            let alias = Self.normalize(icao)
+            guard !alias.isEmpty else { continue }
+            if let existing = icaoToIATA[alias], existing != code { ambiguousICAO.insert(alias) }
+            icaoToIATA[alias] = code
+        }
+        // Explicit unresolved status takes precedence over any stale zone entry.
+        for (code, reason) in unresolved { self.unresolved[Self.normalize(code)] = reason }
+        for (code, identifier) in timeZones {
+            let key = Self.normalize(code)
+            guard knownIATA.contains(key), let zone = TimeZone(identifier: identifier) else { continue }
+            if let previous = zones[key], previous != zone {
+                self.unresolved[key] = "Conflicting normalized airport codes."
             }
-        } catch {
-            #if DEBUG
-            print("[AirportDirectory] Failed to load airports.json: \(error)")
-            #endif
+            zones[key] = zone
         }
     }
 
-    private func loadTimeZones() {
-        guard let url = resourceURL(named: "timezones", extension: "json") else { return }
-        do {
-            let data = try Data(contentsOf: url)
-            if let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let airports = raw["airports"] as? [String: String] {
-                for (iata, identifier) in airports {
-                    if let tz = TimeZone(identifier: identifier) {
-                        iataToTimeZone[iata.uppercased()] = tz
-                    }
-                }
-            }
-            if let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let cities = raw["cities"] as? [String: String] {
-                for (city, identifier) in cities {
-                    if let tz = TimeZone(identifier: identifier) {
-                        iataToTimeZone[city.uppercased()] = tz
-                    }
-                }
-            }
-        } catch {
-            #if DEBUG
-            print("[AirportDirectory] Failed to load timezones.json: \(error)")
-            #endif
-        }
+    private struct Airport: Decodable { let icao: String? }
+    private struct ZoneFile: Decodable {
+        let airports: [String: String]
+        let unresolvedAirports: [String: String]?
     }
 
     private func resourceURL(named name: String, extension ext: String) -> URL? {
