@@ -308,7 +308,6 @@
         "Atlantic/Stanley",
         "Australia/Adelaide",
         "Australia/Brisbane",
-        "Australia/Brisbane",
         "Australia/Broken_Hill",
         "Australia/Currie",
         "Australia/Darwin",
@@ -427,10 +426,7 @@
         "Pacific/Tongatapu",
         "Pacific/Truk",
         "Pacific/Wake",
-        "Pacific/Wallis",
-        "Asia/Manila",
-        "Asia/Jakarta",
-        "Asia/Kolkata"
+        "Pacific/Wallis"
     ],
     "cities": {
         "Abidjan": "Africa/Abidjan",
